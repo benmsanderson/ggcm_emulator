@@ -23,12 +23,24 @@
 
 """This is an example of using Global Gridded Crop Model (GGCM) Emulator
 
+Usage:
+    python usage_example.py                # Interactive prompts
+    python usage_example.py --auto-download  # Auto-download missing files
+
 :Author: Nikolay Khabarov, khabarov@iiasa.ac.at
 :Date: 2026-04-09
 """
 
 import ggcm_emulator as emu
 import numpy as np
+import sys
+
+
+# Check for --auto-download flag
+auto_download = '--auto-download' in sys.argv
+if auto_download:
+    print("Auto-download mode enabled\n")
+    emu.auto_download_enabled = True
 
 
 ############### Define inputs for estimating crop yields ###############
@@ -67,6 +79,14 @@ emu.setup(data_dir='./data-emu', crop_model='LPJmL')
 ############### Running emulators for a list of crops ##################
 
 crop_list = ['maize', 'rice', 'soy', 'spring_wheat', 'winter_wheat']
+
+# Check for and download any missing files before entering the loop.
+# Shows a single prompt listing all missing files rather than one per crop.
+if not emu.ensure_downloaded(crop_list):
+    print("Missing files not downloaded. Re-run with --auto-download, or run "
+          "python setup_data.py to download manually.")
+    sys.exit(0)
+
 emu_list = []
 
 # Create crop-specific emulators and add them to the list

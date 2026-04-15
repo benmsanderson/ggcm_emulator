@@ -44,19 +44,32 @@ Usage example:
 import numpy as np
 import xarray as xr
 import netCDF4 as netcdf
+from pathlib import Path
+import warnings
+
+try:
+    import data_catalog as catalog
+    import zenodo_fetcher
+    _has_fetcher = True
+except ImportError:
+    _has_fetcher = False
 
 data_dir = './data-emu'
 crop_model = 'LPJmL'
+emulator_variant = 'A0'   # default variant (A0 or A1)
+auto_download_enabled = False  # global flag for auto-downloading missing files
 T_agmerra = 0             # placeholder for historical temperatures
 W_agmerra = 0             # placeholder for historical precipitation
 _setup_ok = False         # flag indicating successful setup
 
-def setup(data_dir='./data-emu', crop_model='LPJmL'):
+def setup(data_dir='./data-emu', crop_model='LPJmL', variant='A0', auto_download=False):
     """Function to carry out basic setup of this module
 
     Args:
         data_dir (string): data files folder;
-        crop_model (string): crop model name.
+        crop_model (string): crop model name;
+        variant (string): 'A0' (no adaptation) or 'A1' (with adaptation);
+        auto_download (bool): automatically download missing files.
 
     Returns:
         Nothing.
@@ -105,9 +118,13 @@ def setup(data_dir='./data-emu', crop_model='LPJmL'):
     Franke et al., 2020, https://doi.org/10.5194/gmd-13-3995-2020
     """
 
-    global T_agmerra, W_agmerra, _setup_ok
+    global T_agmerra, W_agmerra, _setup_ok, emulator_variant
 
     _setup_ok = False # setup is yet incomplete
+
+    # Validate variant
+    if variant not in ['A0', 'A1']:
+        raise ValueError("variant must be 'A0' or 'A1'")
 
     # We want to access module global variables and assign them the
     # values of respective namesake local variables (function
@@ -116,6 +133,10 @@ def setup(data_dir='./data-emu', crop_model='LPJmL'):
 
     globals()['data_dir'] = data_dir
     globals()['crop_model'] = crop_model
+    globals()['emulator_variant'] = variant
+
+    # Create data directory if it doesn't exist
+    Path(data_dir).mkdir(parents=True, exist_ok=True)
 
     # Historical temperature and precipitation file names
 
@@ -129,26 +150,124 @@ def setup(data_dir='./data-emu', crop_model='LPJmL'):
         + '/agmerra-prate-avg-1980-2010-05deg-adjlon.nc4'
     )
 
+    # Check if AgMERRA files exist
+    agmerra_temp_exists = Path(file_agmerra_ann_avg_Temp).exists()
+    agmerra_prec_exists = Path(file_agmerra_ann_avg_Prec).exists()
+
+    if not (agmerra_temp_exists and agmerra_prec_exists):
+        missing = []
+        if not agmerra_temp_exists:
+            missing.append('agmerra-tavg-avg-1980-2010-05deg-adjlon.nc4')
+        if not agmerra_prec_exists:
+            missing.append('agmerra-prate-avg-1980-2010-05deg-adjlon.nc4')
+        
+        print(f"Warning: Missing AgMERRA climate data files in {data_dir}:")
+        for f in missing:
+            print(f"  - {f}")
+        print("\nThese files must be manually downloaded from:")
+        print("  https://data.giss.nasa.gov/impacts/agmipcf/agmerra/")
+        print("\nSee documentation for preparation steps using CDO.")
+        print("-" * 60)
+
     # Loading data from netcdf files
+    try:
+        nc = netcdf.Dataset(file_agmerra_ann_avg_Temp, 'r')
+        T_agmerra = nc.variables['tavg'][0,:,:]
+        # units: degrees Celsius
+        # (there is only one time value in the file, no need to keep three
+        # dimensions)
+        nc.close()
 
-    nc = netcdf.Dataset(file_agmerra_ann_avg_Temp, 'r')
-    T_agmerra = nc.variables['tavg'][0,:,:]
-    # units: degrees Celsius
-    # (there is only one time value in the file, no need to keep three
-    # dimensions)
+        nc = netcdf.Dataset(file_agmerra_ann_avg_Prec, 'r')
+        W_agmerra = nc.variables['prate'][0,:,:] * 365.25
+        # converting units: mm/day to mm/year
+        # (there is only one time value in the file, no need to keep three
+        # dimensions)
+        nc.close()
 
-    nc = netcdf.Dataset(file_agmerra_ann_avg_Prec, 'r')
-    W_agmerra = nc.variables['prate'][0,:,:] * 365.25
-    # converting units: mm/day to mm/year
-    # (there is only one time value in the file, no need to keep three
-    # dimensions)
+        # Ensure that there are no zeros in 'W_agmerra' as we'll divide by
+        # these values. Precipitation of < 1 mm/year is practically equal
+        # to 1 mm/year)
+        W_agmerra[W_agmerra < 1] = 1
 
-    # Ensure that there are no zeros in 'W_agmerra' as we'll divide by
-    # these values. Precipitation of < 1 mm/year is practically equal
-    # to 1 mm/year) {$def:ref$1$}
-    W_agmerra[W_agmerra < 1] = 1
+        _setup_ok = True
 
-    _setup_ok = True
+    except FileNotFoundError as e:
+        _setup_ok = False
+        raise FileNotFoundError(
+            f"Failed to load AgMERRA data files. "
+            f"Please ensure they are in {data_dir}. Error: {e}"
+        )
+
+
+def ensure_downloaded(crop_list, variant=None):
+    """Check all files in crop_list and prompt once to download all missing ones.
+
+    Call this before creating Emulator instances to discover all missing files
+    up front and handle them with a single prompt, rather than being prompted
+    per-crop.
+
+    Args:
+        crop_list (list): List of crop names to check (e.g. ['maize', 'rice']).
+        variant (str, optional): 'A0' or 'A1'. Defaults to the variant set by
+                                 setup().
+
+    Returns:
+        bool: True if all requested files are present after the call.
+    """
+    global data_dir, crop_model, emulator_variant, auto_download_enabled
+
+    if not _has_fetcher:
+        return True  # Can't check availability, assume files are present
+
+    v = variant if variant is not None else emulator_variant
+
+    # Collect missing files
+    missing_crops = []
+    for crop_name in crop_list:
+        if not catalog.is_available(crop_model, crop_name, v):
+            continue
+        filepath = Path(data_dir) / catalog.get_filename(crop_model, crop_name, v)
+        if not filepath.exists():
+            missing_crops.append(crop_name)
+
+    if not missing_crops:
+        return True
+
+    # Show the full list of missing files
+    print(f"\n{len(missing_crops)} file(s) missing for {crop_model} ({v}):")
+    for crop_name in missing_crops:
+        print(f"  - {catalog.get_filename(crop_model, crop_name, v)}")
+
+    # Determine whether to auto-download or prompt
+    if auto_download_enabled:
+        print(f"\nAuto-downloading {len(missing_crops)} file(s)...")
+        should_download = True
+    else:
+        try:
+            response = input(
+                f"\nDownload {len(missing_crops)} file(s) from Zenodo? (y/N): "
+            ).strip().lower()
+            should_download = (response == 'y')
+        except EOFError:
+            should_download = False
+
+    if not should_download:
+        return False
+
+    # Download all missing files
+    all_ok = True
+    for crop_name in missing_crops:
+        ok = zenodo_fetcher.download_data(
+            data_dir=data_dir,
+            crop_model=crop_model,
+            crop=crop_name,
+            variant=v
+        )
+        if not ok:
+            all_ok = False
+
+    return all_ok
 
 
 class Emulator:
@@ -158,22 +277,44 @@ class Emulator:
     in the module setup() function.
     """
 
-    def __init__(self, crop_name):
+    def __init__(self, crop_name, variant=None, auto_download=None):
         """Constructs crop-specific yield emulator
 
         This function is storing 'crop_name' in the namesake attribute
         of the class instance and loading polynomial coefficients from a
         netcdf file, using the settings configured by earlier call
         to module setup() function.
+
+        Args:
+            crop_name (str): Name of the crop
+            variant (str, optional): 'A0' or 'A1'. If None, uses the
+                                    variant from setup()
+            auto_download (bool, optional): Auto-download missing files.
+                                           If None, uses module setting
         """
 
-        global _setup_ok, data_dir, crop_model
+        global _setup_ok, data_dir, crop_model, emulator_variant, auto_download_enabled
 
         if not _setup_ok:
             raise Exception("Can't instantiate emulator: setup() has \
                 to be called first.")
 
         self.crop_name = crop_name
+        self.variant = variant if variant is not None else emulator_variant
+
+        # Validate variant
+        if self.variant not in ['A0', 'A1']:
+            raise ValueError("variant must be 'A0' or 'A1'")
+
+        # Check if this crop/model/variant combo is available
+        if _has_fetcher:
+            if not catalog.is_available(crop_model, crop_name, self.variant):
+                available = catalog.get_available_crops(crop_model)
+                raise ValueError(
+                    f"Crop '{crop_name}' not available for model '{crop_model}' "
+                    f"with variant '{self.variant}'. "
+                    f"Available crops: {', '.join(available)}"
+                )
 
         # Keeping the data location for possible user debugging needs
         # as it contains current values of global variables 'data_dir'
@@ -182,13 +323,88 @@ class Emulator:
             data_dir
             + '/' + crop_model
             + '_' + crop_name
-            + '_ggcmi_phase2_emulator_A0.nc4'
+            + '_ggcmi_phase2_emulator_' + self.variant + '.nc4'
         )
 
+        # Check if file exists, try to download if missing
+        if not Path(self.file_emulator_coefficients).exists():
+            # Determine if we should auto-download
+            should_auto_download = auto_download
+            if should_auto_download is None:
+                should_auto_download = auto_download_enabled
+            
+            # Try to auto-download
+            if should_auto_download and _has_fetcher:
+                self._auto_download_file()
+            elif _has_fetcher and not auto_download_enabled:
+                # Prompt user for confirmation
+                self._prompt_and_download()
+            else:
+                # Can't download, raise error
+                self._raise_download_error()
+        
         # Load and store polynomial coefficients
-        nc = netcdf.Dataset(self.file_emulator_coefficients, 'r')
-        self.K = nc.variables['K_rf'][:,:,:]
-
+        try:
+            nc = netcdf.Dataset(self.file_emulator_coefficients, 'r')
+            self.K = nc.variables['K_rf'][:,:,:]
+            nc.close()
+        except Exception as e:
+            raise RuntimeError(
+                f"Failed to load emulator file {self.file_emulator_coefficients}: {e}"
+            )
+    
+    def _auto_download_file(self):
+        """Automatically download the missing emulator file"""
+        global crop_model
+        
+        print(f"\nDownloading {self.crop_name} ({self.variant}) for {crop_model}...")
+        success = zenodo_fetcher.download_data(
+            data_dir=globals()['data_dir'],
+            crop_model=crop_model,
+            crop=self.crop_name,
+            variant=self.variant
+        )
+        
+        if not success:
+            self._raise_download_error()
+    
+    def _prompt_and_download(self):
+        """Prompt user and download if confirmed"""
+        global crop_model
+        
+        msg = (
+            f"\nFile not found: {self.file_emulator_coefficients}\n"
+            f"Download {self.crop_name} ({self.variant}) from Zenodo? (y/N): "
+        )
+        
+        try:
+            response = input(msg).strip().lower()
+            if response == 'y':
+                self._auto_download_file()
+            else:
+                self._raise_download_error()
+        except EOFError:
+            # No interactive terminal available
+            self._raise_download_error()
+    
+    def _raise_download_error(self):
+        """Raise a helpful download error"""
+        global crop_model
+        
+        msg = (
+            f"File not found: {self.file_emulator_coefficients}\n\n"
+            f"You can download it using:\n"
+            f"  Option 1 (Python API):\n"
+            f"    import ggcm_emulator as emu\n"
+            f"    emu.download_data('{crop_model}', '{self.crop_name}', '{self.variant}')\n\n"
+            f"  Option 2 (Command-line):\n"
+            f"    python setup_data.py\n\n"
+            f"  Option 3 (Auto-download in scripts):\n"
+            f"    import ggcm_emulator as emu\n"
+            f"    emu.auto_download_enabled = True\n"
+            f"    e = emu.Emulator('{self.crop_name}')\n"
+        )
+        raise FileNotFoundError(msg)
 
     def get_yields(self, Ca, Ta, Wa, Na):
         """Estimates yield for a crop using polynomial emulator
@@ -352,6 +568,136 @@ def save05deg2nc(X, variable_name, units, file_name,
     parms = {variable_name:
                 {"dtype": "float32", "zlib": True, "complevel": 9}}
     da.to_netcdf(file_name, encoding=parms)
+
+
+########### Data discovery and download convenience functions ##########
+
+def get_available_crops(crop_model_name=None):
+    """Get list of available crops
+    
+    Args:
+        crop_model_name (str, optional): If provided, return crops
+                                        available for this model.
+                                        If None, return all crop types.
+    
+    Returns:
+        list: Crop names
+    
+    Raises:
+        ImportError: If data catalog module is not available
+    """
+    if not _has_fetcher:
+        raise ImportError("Data catalog not available. "
+                         "Cannot discover available crops.")
+    
+    return catalog.get_available_crops(crop_model_name)
+
+
+def get_available_models(crop_name=None):
+    """Get list of available crop models
+    
+    Args:
+        crop_name (str, optional): If provided, return models
+                                  that support this crop.
+                                  If None, return all models.
+    
+    Returns:
+        list: Model names
+    
+    Raises:
+        ImportError: If data catalog module is not available
+    """
+    if not _has_fetcher:
+        raise ImportError("Data catalog not available. "
+                         "Cannot discover available models.")
+    
+    return catalog.get_available_models(crop_name)
+
+
+def download_data(
+    model=None,
+    crop_name=None,
+    variant='A0',
+    data_dir_path=None
+):
+    """Download emulator data from Zenodo
+    
+    Args:
+        model (str, optional): Crop model to download. If None,
+                             downloads specified crop from all models.
+        crop_name (str, optional): Crop to download. If None,
+                                 downloads all crops from model.
+        variant (str): 'A0' or 'A1' (default: 'A0')
+        data_dir_path (str, optional): Where to download.
+                                      If None, uses module data_dir.
+    
+    Returns:
+        bool: True if download successful, False otherwise
+    
+    Raises:
+        ImportError: If zenodo_fetcher module is not available
+    
+    Examples:
+        # Download maize from LPJmL model
+        emu.download_data(model='LPJmL', crop_name='maize')
+        
+        # Download all crops from LPJmL
+        emu.download_data(model='LPJmL', variant='A0')
+        
+        # Download maize from all models
+        emu.download_data(crop_name='maize', variant='A0')
+    """
+    if not _has_fetcher:
+        raise ImportError("Zenodo fetcher not available. "
+                         "Cannot download data.")
+    
+    download_dir = data_dir_path if data_dir_path else globals()['data_dir']
+    
+    return zenodo_fetcher.download_data(
+        data_dir=download_dir,
+        crop_model=model,
+        crop=crop_name,
+        variant=variant
+    )
+
+
+def list_available_data(crop_model_name=None):
+    """List all available emulator files in the catalog
+    
+    Args:
+        crop_model_name (str, optional): Filter by model name
+    
+    Returns:
+        list: (model, crop, variant, filename) tuples
+    
+    Raises:
+        ImportError: If data catalog module is not available
+    """
+    if not _has_fetcher:
+        raise ImportError("Data catalog not available. "
+                         "Cannot list available data.")
+    
+    files = catalog.list_all_files()
+    
+    if crop_model_name:
+        files = [f for f in files if f[0] == crop_model_name]
+    
+    return files
+
+
+def get_data_catalog_info():
+    """Get information about available data in the catalog
+    
+    Returns:
+        dict: Statistics about catalog
+    
+    Raises:
+        ImportError: If data catalog module is not available
+    """
+    if not _has_fetcher:
+        raise ImportError("Data catalog not available.")
+    
+    return catalog.get_statistics()
 
 
 ########### Usage example. Runs if this module is executed. ############

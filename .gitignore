@@ -1,0 +1,24 @@
+# Virtual environment
+ggcm_env/
+
+# Downloaded emulator coefficient files (fetch via setup_data.py)
+data-emu/*_ggcmi_phase2_emulator_*.nc4
+
+# Temporary / test output files
+z-*.nc4
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Jupyter checkpoints
+.ipynb_checkpoints/
+notebooks/.ipynb_checkpoints/
+
+# macOS metadata
+.DS_Store
+
+# Editor directories
+.vscode/settings.json
